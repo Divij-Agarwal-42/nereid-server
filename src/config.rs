@@ -152,7 +152,15 @@ impl<'de> Deserialize<'de> for ModelDevice {
         D: serde::Deserializer<'de>,
     {
         let raw = String::deserialize(deserializer)?;
-        match raw.as_str() {
+        raw.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+impl std::str::FromStr for ModelDevice {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw {
             "cpu" => Ok(ModelDevice::Cpu),
             "cuda" => Ok(ModelDevice::Cuda(0)),
             other => other
@@ -160,9 +168,9 @@ impl<'de> Deserialize<'de> for ModelDevice {
                 .and_then(|index| index.parse::<usize>().ok())
                 .map(ModelDevice::Cuda)
                 .ok_or_else(|| {
-                    serde::de::Error::custom(format!(
+                    format!(
                         "invalid device '{other}': expected \"cpu\", \"cuda\", or \"cuda:<index>\""
-                    ))
+                    )
                 }),
         }
     }

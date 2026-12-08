@@ -21,7 +21,7 @@
 //! and `/metrics` are served by `crate::http` on `server.http_addr`.
 //!
 //! Not implemented (deferred): `BYTES` (variable-length) tensors, the HTTP/REST
-//! `/v2` mirror, and the model load/unload, config and statistics RPCs.
+//! `/v2` mirror, and the model config and statistics RPCs.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -41,8 +41,10 @@ use crate::proto::repository_index_response::ModelIndex;
 use crate::proto::{
     ModelInferRequest, ModelInferResponse, ModelMetadataRequest, ModelMetadataResponse,
     ModelReadyRequest, ModelReadyResponse, ModelStreamInferResponse, RepositoryIndexRequest,
-    RepositoryIndexResponse, ServerLiveRequest, ServerLiveResponse, ServerMetadataRequest,
-    ServerMetadataResponse, ServerReadyRequest, ServerReadyResponse,
+    RepositoryIndexResponse, RepositoryModelLoadRequest, RepositoryModelLoadResponse,
+    RepositoryModelUnloadRequest, RepositoryModelUnloadResponse, ServerLiveRequest,
+    ServerLiveResponse, ServerMetadataRequest, ServerMetadataResponse, ServerReadyRequest,
+    ServerReadyResponse,
 };
 
 /// KServe spells 32-bit float exactly this way; it's also the default datatype
@@ -230,6 +232,17 @@ pub struct TritonService {
 }
 
 impl TritonService {
+    fn check_repository(&self, name: &str) -> Result<(), Status> {
+        let served = self.model_manager.repository_name();
+        if !name.is_empty() && name != served {
+            return Err(Status::not_found(format!(
+                "unknown model repository '{}': this server serves only '{served}'",
+                name
+            )));
+        }
+        Ok(())
+    }
+
     pub fn new(model_manager: Arc<ModelManager>) -> Self {
         Self { model_manager }
     }
@@ -269,7 +282,7 @@ impl GrpcInferenceService for TritonService {
         Ok(Response::new(ServerMetadataResponse {
             name: "nereid".to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
-            extensions: Vec::new(),
+            extensions: vec!["model_repository".into()],
         }))
     }
 
@@ -351,25 +364,58 @@ impl GrpcInferenceService for TritonService {
         Ok(Response::new(self.infer_once(request.into_inner()).await?))
     }
 
-    /// The model repository index: one `READY` entry per configured model, in
-    /// `nereid.yaml` order, at version `"1"`. Clients that discover what a
-    /// server can serve call this on connect. nereid serves exactly one
-    /// repository, named after `server.ml_backends_path`: a request may leave
-    /// `repository_name` empty (the index of all repositories, as the proto
-    /// defines it) or name that repository; any other name is `NOT_FOUND`.
-    /// Every model is loaded at startup, so `ready: true` filters nothing out.
+    async fn repository_model_load(
+        &self,
+        request: Request<RepositoryModelLoadRequest>,
+    ) -> Result<Response<RepositoryModelLoadResponse>, Status> {
+        use crate::proto::model_repository_parameter::ParameterChoice;
+        let request = request.into_inner();
+        self.check_repository(&request.repository_name)?;
+        let mut settings = crate::config::ModelSettings::default();
+        for (key, param) in request.parameters {
+            match (key.as_str(), param.parameter_choice) {
+                ("device", Some(ParameterChoice::StringParam(value))) => {
+                    settings.device = Some(value.parse().map_err(Status::invalid_argument)?)
+                }
+                ("queue_capacity", Some(ParameterChoice::Int64Param(value))) => {
+                    settings.queue_capacity = Some(
+                        usize::try_from(value)
+                            .map_err(|_| Status::invalid_argument("invalid queue_capacity"))?,
+                    )
+                }
+                _ => {
+                    return Err(Status::invalid_argument(format!(
+                        "invalid load parameter '{key}'"
+                    )));
+                }
+            }
+        }
+        self.model_manager
+            .load(request.model_name, settings)
+            .await?;
+        Ok(Response::new(RepositoryModelLoadResponse {}))
+    }
+
+    async fn repository_model_unload(
+        &self,
+        request: Request<RepositoryModelUnloadRequest>,
+    ) -> Result<Response<RepositoryModelUnloadResponse>, Status> {
+        let request = request.into_inner();
+        self.check_repository(&request.repository_name)?;
+        if !request.parameters.is_empty() {
+            return Err(Status::invalid_argument("unload takes no parameters"));
+        }
+        self.model_manager.unload(&request.model_name).await?;
+        Ok(Response::new(RepositoryModelUnloadResponse {}))
+    }
+
+    /// Snapshot the loaded models in the selected repository.
     async fn repository_index(
         &self,
         request: Request<RepositoryIndexRequest>,
     ) -> Result<Response<RepositoryIndexResponse>, Status> {
         let request = request.into_inner();
-        let served = self.model_manager.repository_name();
-        if !request.repository_name.is_empty() && request.repository_name != served {
-            return Err(Status::not_found(format!(
-                "unknown model repository '{}': this server serves only '{served}'",
-                request.repository_name
-            )));
-        }
+        self.check_repository(&request.repository_name)?;
         let models = self
             .model_manager
             .configured_models()
@@ -696,7 +742,12 @@ mod triton_e2e_tests {
             ModelManager::from_config(&config, std::path::Path::new("nereid.yaml"))
                 .expect("model manager should build"),
         );
-        let triton = TritonService::new(model_manager.clone());
+        let addr = serve_triton(model_manager.clone()).await;
+        (addr, model_manager)
+    }
+
+    async fn serve_triton(model_manager: Arc<ModelManager>) -> SocketAddr {
+        let triton = TritonService::new(model_manager);
 
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
@@ -709,7 +760,7 @@ mod triton_e2e_tests {
                 .serve_with_incoming(incoming)
                 .await;
         });
-        (addr, model_manager)
+        addr
     }
 
     /// The integer sample of the series `name{labels}` in rendered metrics.
@@ -1462,6 +1513,102 @@ mod triton_e2e_tests {
             outputs: Vec::new(),
             raw_input_contents: vec![bytes],
         }
+    }
+
+    #[tokio::test]
+    async fn repository_lifecycle_across_transports() {
+        use crate::proto::{ModelRepositoryParameter, model_repository_parameter::ParameterChoice};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn post(addr: SocketAddr, operation: &str, body: &str) -> String {
+            let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let path = format!("/v2/repository/models/model3/{operation}");
+            let request = format!(
+                "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(request.as_bytes()).await.unwrap();
+            let mut reply = String::new();
+            socket.read_to_string(&mut reply).await.unwrap();
+            reply
+        }
+
+        let root = fixtures_dir();
+        let path =
+            std::env::temp_dir().join(format!("nereid-lifecycle-{}.yaml", std::process::id()));
+        std::fs::write(&path, format!("server: {{bind_addr: 'localhost:1', ml_backends_path: '{}'}}\nmodels: [{{name: multi}}]",root.display())).unwrap();
+        let config = crate::config::load_server_config(&path).unwrap();
+        let manager = Arc::new(ModelManager::from_config(&config, &path).unwrap());
+        let mut grpc = connect(serve_triton(manager.clone()).await).await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http = listener.local_addr().unwrap();
+        tokio::spawn(crate::http::serve_on(listener, manager));
+
+        let body = r#"{"parameters":{"queue_capacity":4}}"#;
+        assert!(post(http, "load", body).await.starts_with("HTTP/1.1 200"));
+        let index = grpc
+            .repository_index(RepositoryIndexRequest::default())
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            index
+                .models
+                .iter()
+                .map(|m| m.name.as_str())
+                .collect::<Vec<_>>(),
+            ["multi", "model3"]
+        );
+        let request = infer_request("model3", vec![1, 16], vec![0; 64]);
+        let (_, expected) = direct_forward_f32(&root.join("model3/mlp.pt"), &[0.; 16], &[1, 16]);
+        assert_eq!(
+            grpc.model_infer(request.clone())
+                .await
+                .unwrap()
+                .into_inner()
+                .raw_output_contents,
+            vec![expected]
+        );
+        let mut load = RepositoryModelLoadRequest {
+            model_name: "model3".into(),
+            ..Default::default()
+        };
+        grpc.repository_model_load(load.clone()).await.unwrap();
+        load.parameters.insert(
+            "queue_capacity".into(),
+            ModelRepositoryParameter {
+                parameter_choice: Some(ParameterChoice::Int64Param(2)),
+            },
+        );
+        assert_eq!(
+            grpc.repository_model_load(load.clone())
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::FailedPrecondition
+        );
+        grpc.repository_model_unload(RepositoryModelUnloadRequest {
+            model_name: "model3".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            grpc.model_infer(request).await.unwrap_err().code(),
+            tonic::Code::NotFound
+        );
+        let index = grpc
+            .repository_index(RepositoryIndexRequest::default())
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(index.models.len(), 1);
+        assert_eq!(index.models[0].name, "multi");
+        grpc.repository_model_load(load).await.unwrap();
+        assert!(post(http, "load", body).await.starts_with("HTTP/1.1 409"));
+        assert!(post(http, "unload", body).await.starts_with("HTTP/1.1 400"));
+        assert!(post(http, "unload", "").await.starts_with("HTTP/1.1 200"));
+        std::fs::remove_file(path).unwrap();
     }
 
     /// A model whose output shape contradicts its declared `output_shape` is
