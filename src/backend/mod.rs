@@ -148,6 +148,74 @@ fn model_log(msg: &str) {
     println!("[nereid-server] {msg}");
 }
 
+fn validate_name(name: &str) -> Result<(), Status> {
+    if name.trim().is_empty()
+        || name.contains(['/', '\\'])
+        || !matches!(
+            Path::new(name).components().next(),
+            Some(std::path::Component::Normal(_))
+        )
+    {
+        return Err(Status::invalid_argument(
+            "model name must be one normal path component",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn model_names_are_single_components() {
+    for invalid in ["", " ", ".", "..", "/a", "a/b", "a/", "a\\b"] {
+        assert!(validate_name(invalid).is_err(), "{invalid:?}");
+    }
+    assert!(validate_name("model.v1").is_ok());
+}
+
+fn prepare_model(ml_backends_dir: &Path, model_cfg: &ModelConfig) -> Result<ModelEntry, Status> {
+    validate_name(&model_cfg.name)?;
+    let model_dir =
+        std::fs::canonicalize(ml_backends_dir.join(&model_cfg.name)).map_err(|err| {
+            Status::new(
+                if err.kind() == std::io::ErrorKind::NotFound {
+                    tonic::Code::NotFound
+                } else {
+                    tonic::Code::FailedPrecondition
+                },
+                format!(
+                    "failed to resolve model directory for '{}' under '{}': {err}",
+                    model_cfg.name,
+                    ml_backends_dir.display()
+                ),
+            )
+        })?;
+    if !model_dir.starts_with(ml_backends_dir) || model_dir == ml_backends_dir {
+        return Err(Status::invalid_argument(
+            "model directory must be inside the repository",
+        ));
+    }
+    if !model_dir.is_dir() {
+        return Err(Status::failed_precondition(format!(
+            "configured model '{}' is not a directory under '{}'",
+            model_cfg.name,
+            ml_backends_dir.display()
+        )));
+    }
+
+    let registration = detect_backend(&model_dir, &model_cfg.name, model_cfg.backend.as_deref())?;
+    let (backend, contract) = (registration.load)(&model_dir, model_cfg)?;
+    model_log(&format!(
+        "loaded model={} backend={} version={}",
+        model_cfg.name, registration.name, registration.version
+    ));
+
+    Ok(ModelEntry {
+        backend: Arc::from(backend),
+        contract,
+        permits: Arc::new(Semaphore::new(model_cfg.queue_capacity)),
+    })
+}
+
 impl ModelManager {
     pub fn from_config(config: &ServerConfig) -> Result<Self, Status> {
         let ml_backends_dir =
@@ -167,39 +235,9 @@ impl ModelManager {
         let mut model_names = Vec::with_capacity(config.models.len());
         let mut entries = HashMap::with_capacity(config.models.len());
         for model_cfg in &config.models {
-            let model_dir =
-                std::fs::canonicalize(ml_backends_dir.join(&model_cfg.name)).map_err(|err| {
-                    Status::failed_precondition(format!(
-                        "failed to resolve model directory for '{}' under '{}': {err}",
-                        model_cfg.name,
-                        ml_backends_dir.display()
-                    ))
-                })?;
-            if !model_dir.is_dir() {
-                return Err(Status::failed_precondition(format!(
-                    "configured model '{}' is not a directory under '{}'",
-                    model_cfg.name,
-                    ml_backends_dir.display()
-                )));
-            }
-
-            let registration =
-                detect_backend(&model_dir, &model_cfg.name, model_cfg.backend.as_deref())?;
-            let (backend, contract) = (registration.load)(&model_dir, model_cfg)?;
-            model_log(&format!(
-                "loaded model={} backend={} version={}",
-                model_cfg.name, registration.name, registration.version
-            ));
-
+            let entry = prepare_model(&ml_backends_dir, model_cfg)?;
             model_names.push(model_cfg.name.clone());
-            entries.insert(
-                model_cfg.name.clone(),
-                ModelEntry {
-                    backend: Arc::from(backend),
-                    contract,
-                    permits: Arc::new(Semaphore::new(model_cfg.queue_capacity)),
-                },
-            );
+            entries.insert(model_cfg.name.clone(), entry);
         }
 
         let metrics = Arc::new(InferenceMetrics::new(model_names.iter().cloned()));
