@@ -18,7 +18,8 @@ against any other server's model-repository layout.
 ## Implemented RPCs
 
 `ServerLive`, `ServerReady`, `ModelReady`, `ServerMetadata`, `ModelMetadata`, unary `ModelInfer`,
-streaming `ModelStreamInfer`, and `RepositoryIndex`.
+streaming `ModelStreamInfer`, `RepositoryIndex`, `RepositoryModelLoad`, and `RepositoryModelUnload`.
+For the HTTP and gRPC commands, parameters, and retry semantics, see [Runtime model loading](runtime-model-loading.md).
 
 - **Datatypes** are the KServe fixed-width kinds: `FP16/32/64`, `INT8/16/32/64`, `UINT8`, `BOOL`,
   `BF16`, plus `UINT16/32/64` on the native (ONNX/TensorFlow) path.
@@ -46,7 +47,7 @@ Kubernetes probes speak HTTP, not gRPC, so the KServe v2 health endpoints are se
 |---|---|
 | `GET /v2/health/live` | `200` once the server is up. |
 | `GET /v2/health/ready` | `200` once the server is up. nereid loads every configured model before it listens and fails startup otherwise, so a running server is a ready one — the same answer gRPC `ServerReady` gives. |
-| `GET /v2/models/{name}/ready` | `200` for a configured model, else `400` (Triton's code). |
+| `GET /v2/models/{name}/ready` | `200` for an active model, else `400` (Triton's code). |
 | `GET /v2/models/{name}/versions/{version}/ready` | As above, for the single version `1`. |
 
 All answer with an empty body. A probe block for a Deployment:
@@ -61,7 +62,7 @@ readinessProbe:
 The rest of the HTTP/REST `/v2` surface — inference and metadata — is not implemented.
 
 > **Not implemented (deferred):** Torch `UINT16/32/64` and `BYTES`; the HTTP/REST `/v2` mirror;
-> and the model load/unload, config and statistics RPCs.
+> and the model config and statistics RPCs.
 
 ## Verifying compatibility
 
