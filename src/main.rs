@@ -176,7 +176,7 @@ impl Nereid for NereidService {
 
         let entry = self.model_manager.lookup(&model_name)?;
         // From here the request is attributed to the model in the metrics.
-        let timer = self.model_manager.begin_request(&model_name)?;
+        let timer = entry.metrics.begin();
 
         // When the model declares an input tensor, validate and reassemble it
         // from the request stream; otherwise drain the (input-less) stream. The

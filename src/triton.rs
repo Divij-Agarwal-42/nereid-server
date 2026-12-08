@@ -449,7 +449,7 @@ impl TritonService {
         let entry = self.model_manager.lookup(&model_name)?;
         // From here the request is attributed to the model in the metrics:
         // every exit below is a counted success or a counted failure.
-        let mut timer = self.model_manager.begin_request(&model_name)?;
+        let mut timer = entry.metrics.begin();
         let result = self
             .infer_timed(&entry, request, model_name, &mut timer)
             .await;

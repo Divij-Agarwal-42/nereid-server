@@ -158,7 +158,7 @@ mod tests {
     #[tokio::test]
     async fn metrics_endpoint_serves_prometheus_text() {
         let (addr, manager) = spawn_http().await;
-        manager.begin_request("model3").unwrap().succeed();
+        manager.lookup("model3").unwrap().metrics.begin().succeed();
 
         let (status, headers, body) = http_get(addr, "/metrics").await;
         assert_eq!(status, "HTTP/1.1 200 OK");

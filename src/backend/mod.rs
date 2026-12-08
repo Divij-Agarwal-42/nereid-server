@@ -128,6 +128,7 @@ pub trait Backend: Send + Sync {
 }
 
 pub struct ModelEntry {
+    pub metrics: Arc<crate::metrics::ModelMetrics>,
     backend: Arc<dyn Backend>,
     pub contract: Contract,
     permits: Arc<Semaphore>,
@@ -176,7 +177,11 @@ fn model_names_are_single_components() {
     assert!(validate_name("model.v1").is_ok());
 }
 
-fn prepare_model(ml_backends_dir: &Path, model_cfg: &ModelConfig) -> Result<ModelEntry, Status> {
+fn prepare_model(
+    ml_backends_dir: &Path,
+    model_cfg: &ModelConfig,
+    metrics: &InferenceMetrics,
+) -> Result<ModelEntry, Status> {
     validate_name(&model_cfg.name)?;
     let model_dir =
         std::fs::canonicalize(ml_backends_dir.join(&model_cfg.name)).map_err(|err| {
@@ -214,6 +219,7 @@ fn prepare_model(ml_backends_dir: &Path, model_cfg: &ModelConfig) -> Result<Mode
     ));
 
     Ok(ModelEntry {
+        metrics: metrics.register(&model_cfg.name),
         backend: Arc::from(backend),
         contract,
         permits: Arc::new(Semaphore::new(model_cfg.queue_capacity)),
@@ -236,15 +242,15 @@ impl ModelManager {
             )));
         }
 
+        let metrics = Arc::new(InferenceMetrics::default());
         let mut model_names = Vec::with_capacity(config.models.len());
         let mut entries = HashMap::with_capacity(config.models.len());
         for model_cfg in &config.models {
-            let entry = prepare_model(&ml_backends_dir, model_cfg)?;
+            let entry = prepare_model(&ml_backends_dir, model_cfg, &metrics)?;
             model_names.push(model_cfg.name.clone());
             entries.insert(model_cfg.name.clone(), Arc::new(entry));
         }
 
-        let metrics = Arc::new(InferenceMetrics::new(model_names.iter().cloned()));
         Ok(Self {
             repository_name: config.server.ml_backends_path.clone(),
             active: std::sync::RwLock::new(ActiveModels {
@@ -268,18 +274,6 @@ impl ModelManager {
     /// The Prometheus registry every request is accounted in.
     pub fn metrics(&self) -> &Arc<InferenceMetrics> {
         &self.metrics
-    }
-
-    /// Open the metrics accounting for one request to `model_name`. Call it as
-    /// soon as the request has named a configured model and an available
-    /// version, before building its inputs, so `compute_input` and validation
-    /// failures are attributed.
-    pub fn begin_request(&self, model_name: &str) -> Result<RequestTimer, Status> {
-        self.metrics.begin(model_name).ok_or_else(|| {
-            Status::not_found(format!(
-                "model '{model_name}' is not configured in nereid.yaml"
-            ))
-        })
     }
 
     pub fn is_configured(&self, model_name: &str) -> bool {
