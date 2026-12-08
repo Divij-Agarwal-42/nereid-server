@@ -279,17 +279,16 @@ impl GrpcInferenceService for TritonService {
     ) -> Result<Response<ModelMetadataResponse>, Status> {
         let request = request.into_inner();
         let name = request.name;
-        if !self.model_manager.is_configured(&name) || !version_available(&request.version) {
+        if !version_available(&request.version) {
             return Err(Status::not_found(format!(
                 "model '{name}' (version '{}') is not available",
                 request.version
             )));
         }
 
-        let contract = self.model_manager.contract(&name).ok_or_else(|| {
-            Status::not_found(format!("model '{name}' is not configured in nereid.yaml"))
-        })?;
-        let platform = self.model_manager.platform(&name).unwrap_or("").to_string();
+        let entry = self.model_manager.lookup(&name)?;
+        let contract = &entry.contract;
+        let platform = entry.platform().to_string();
 
         let (inputs, outputs) = if contract.strict_output_dtype {
             // Multi-tensor models advertise every named input/output verbatim.
@@ -447,21 +446,12 @@ impl TritonService {
                 request.model_version
             )));
         }
-        let contract = self
-            .model_manager
-            .contract(&model_name)
-            .cloned()
-            .ok_or_else(|| {
-                Status::not_found(format!(
-                    "model '{model_name}' is not configured in nereid.yaml"
-                ))
-            })?;
-
+        let entry = self.model_manager.lookup(&model_name)?;
         // From here the request is attributed to the model in the metrics:
         // every exit below is a counted success or a counted failure.
         let mut timer = self.model_manager.begin_request(&model_name)?;
         let result = self
-            .infer_timed(&contract, request, model_name, &mut timer)
+            .infer_timed(&entry, request, model_name, &mut timer)
             .await;
         match &result {
             Ok(_) => timer.succeed(),
@@ -475,13 +465,14 @@ impl TritonService {
     /// request and serializing the response here belong to no compute phase.
     async fn infer_timed(
         &self,
-        contract: &Contract,
+        entry: &crate::backend::ModelEntry,
         mut request: ModelInferRequest,
         model_name: String,
         timer: &mut RequestTimer,
     ) -> Result<ModelInferResponse, Status> {
+        let contract = &entry.contract;
         let (inputs, expected_batch) = build_input_tensors(contract, &mut request, &model_name)?;
-        let outputs = self.model_manager.infer(&model_name, inputs, timer).await?;
+        let outputs = entry.infer(&model_name, inputs, timer).await?;
 
         if contract.strict_output_dtype {
             serialize_multi(contract, &request, model_name, outputs)

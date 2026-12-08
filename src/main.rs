@@ -174,16 +174,7 @@ impl Nereid for NereidService {
             return Err(Status::invalid_argument("model_name is required"));
         }
 
-        let contract = self
-            .model_manager
-            .contract(&model_name)
-            .cloned()
-            .ok_or_else(|| {
-                Status::not_found(format!(
-                    "model '{model_name}' is not configured in nereid.yaml"
-                ))
-            })?;
-
+        let entry = self.model_manager.lookup(&model_name)?;
         // From here the request is attributed to the model in the metrics.
         let timer = self.model_manager.begin_request(&model_name)?;
 
@@ -191,8 +182,8 @@ impl Nereid for NereidService {
         // from the request stream; otherwise drain the (input-less) stream. The
         // backend then streams its `Checkpoint` response (Python backends also
         // interleave stdout/stderr log chunks).
-        let input = if contract.has_input() {
-            match collect_input_tensor(&mut stream, &contract, &model_name).await {
+        let input = if entry.contract.has_input() {
+            match collect_input_tensor(&mut stream, &entry.contract, &model_name).await {
                 Ok(tensor) => Some(tensor),
                 Err(status) => {
                     timer.fail(&status);
@@ -205,7 +196,7 @@ impl Nereid for NereidService {
         };
 
         // The stream owns the timer from here and ends it when it completes.
-        Ok(Response::new(self.model_manager.checkpoint(
+        Ok(Response::new(entry.checkpoint(
             &model_name,
             input,
             timer,

@@ -127,9 +127,9 @@ pub trait Backend: Send + Sync {
     }
 }
 
-struct ModelEntry {
+pub struct ModelEntry {
     backend: Arc<dyn Backend>,
-    contract: Contract,
+    pub contract: Contract,
     permits: Arc<Semaphore>,
 }
 
@@ -138,10 +138,14 @@ pub struct ModelManager {
     /// `server.ml_backends_path`, verbatim (not canonicalized), which is what
     /// a client names in a `RepositoryIndex` request.
     repository_name: String,
-    model_names: Vec<String>,
-    entries: HashMap<String, ModelEntry>,
+    active: std::sync::RwLock<ActiveModels>,
     /// Per-model Prometheus counters, shared with the `/metrics` endpoint.
     metrics: Arc<InferenceMetrics>,
+}
+
+struct ActiveModels {
+    model_names: Vec<String>,
+    entries: HashMap<String, Arc<ModelEntry>>,
 }
 
 fn model_log(msg: &str) {
@@ -237,14 +241,16 @@ impl ModelManager {
         for model_cfg in &config.models {
             let entry = prepare_model(&ml_backends_dir, model_cfg)?;
             model_names.push(model_cfg.name.clone());
-            entries.insert(model_cfg.name.clone(), entry);
+            entries.insert(model_cfg.name.clone(), Arc::new(entry));
         }
 
         let metrics = Arc::new(InferenceMetrics::new(model_names.iter().cloned()));
         Ok(Self {
             repository_name: config.server.ml_backends_path.clone(),
-            model_names,
-            entries,
+            active: std::sync::RwLock::new(ActiveModels {
+                model_names,
+                entries,
+            }),
             metrics,
         })
     }
@@ -256,7 +262,7 @@ impl ModelManager {
     }
 
     pub fn configured_models(&self) -> Vec<String> {
-        self.model_names.clone()
+        self.active.read().unwrap().model_names.clone()
     }
 
     /// The Prometheus registry every request is accounted in.
@@ -277,17 +283,23 @@ impl ModelManager {
     }
 
     pub fn is_configured(&self, model_name: &str) -> bool {
-        self.entries.contains_key(model_name)
+        self.active.read().unwrap().entries.contains_key(model_name)
     }
 
-    /// The model's tensor contract, for request validation and metadata.
-    pub fn contract(&self, model_name: &str) -> Option<&Contract> {
-        self.entries.get(model_name).map(|e| &e.contract)
+    pub fn lookup(&self, name: &str) -> Result<Arc<ModelEntry>, Status> {
+        self.active
+            .read()
+            .unwrap()
+            .entries
+            .get(name)
+            .cloned()
+            .ok_or_else(|| Status::not_found(format!("model '{name}' is not loaded")))
     }
+}
 
-    /// The Triton platform string for the model.
-    pub fn platform(&self, model_name: &str) -> Option<&'static str> {
-        self.entries.get(model_name).map(|e| e.backend.platform())
+impl ModelEntry {
+    pub fn platform(&self) -> &'static str {
+        self.backend.platform()
     }
 
     /// Run one inference. Inputs must already be validated and in the model's
@@ -303,20 +315,15 @@ impl ModelManager {
         inputs: Vec<Tensor>,
         timer: &mut RequestTimer,
     ) -> Result<Vec<Tensor>, Status> {
-        let entry = self.entries.get(model_name).ok_or_else(|| {
-            Status::not_found(format!(
-                "model '{model_name}' is not configured in nereid.yaml"
-            ))
-        })?;
-        let _permit = entry
+        let permit = self
             .permits
             .clone()
             .try_acquire_owned()
             .map_err(|_| Status::resource_exhausted("model queue full, retry later"))?;
-        let batch = inference_count(&entry.contract, &inputs);
-        let backend = entry.backend.clone();
+        let batch = inference_count(&self.contract, &inputs);
+        let backend = self.backend.clone();
         let name = model_name.to_string();
-        let execution = run_backend(backend, inputs, timer.take_pending()).await;
+        let execution = run_backend(backend, inputs, timer.take_pending(), Some(permit)).await;
         let result = match execution {
             Ok(execution) => {
                 timer.executed(execution.queued, execution.compute, batch);
@@ -342,35 +349,24 @@ impl ModelManager {
     /// over `timer` and ends it when the stream does: `done` with exit code 0
     /// is a success, anything else a failure.
     pub fn checkpoint(
-        &self,
+        self: Arc<Self>,
         model_name: &str,
         input: Option<Tensor>,
         mut timer: RequestTimer,
     ) -> Result<CheckpointStream, Status> {
-        let entry = match self.entries.get(model_name) {
-            Some(entry) => entry,
-            None => {
-                let status = Status::not_found(format!(
-                    "model '{model_name}' is not configured in nereid.yaml"
-                ));
-                timer.fail(&status);
-                return Err(status);
-            }
-        };
-        let batch = inference_count(&entry.contract, input.as_slice());
+        let batch = inference_count(&self.contract, input.as_slice());
         if let Some(stream) =
-            entry
-                .backend
-                .checkpoint_stream(model_name, input.clone(), &entry.contract)
+            self.backend
+                .checkpoint_stream(model_name, input.clone(), &self.contract)
         {
             // This path takes no permit: the backend starts the moment the
             // stream exists, so the request stops awaiting execution here.
             drop(timer.take_pending());
-            return Ok(record_stream(stream, timer, batch));
+            return Ok(record_stream(stream, timer, batch, self));
         }
         // Default: run inference and stream the single output tensor.
-        let backend = entry.backend.clone();
-        let permits = entry.permits.clone();
+        let backend = self.backend.clone();
+        let permits = self.permits.clone();
         let name = model_name.to_string();
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<CheckpointResponse, Status>>(64);
         tokio::spawn(async move {
@@ -390,8 +386,7 @@ impl ModelManager {
                 }
             };
             let inputs = input.into_iter().collect::<Vec<_>>();
-            let execution = run_backend(backend, inputs, timer.take_pending()).await;
-            drop(permit);
+            let execution = run_backend(backend, inputs, timer.take_pending(), Some(permit)).await;
             let outputs = match execution {
                 Ok(execution) => {
                     timer.executed(execution.queued, execution.compute, batch);
@@ -449,9 +444,11 @@ async fn run_backend(
     backend: Arc<dyn Backend>,
     inputs: Vec<Tensor>,
     pending: Option<PendingSlot>,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> Result<Execution, Status> {
     let queued_at = Instant::now();
     let (started, compute, result) = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         let mut clock = ComputeClock::start();
         let started = clock.started;
         // Execution begins here: the request is no longer awaiting one.
@@ -474,11 +471,17 @@ async fn run_backend(
 /// `compute_infer`; a terminal `done` with exit code 0 is a success, a non-zero
 /// exit or an error status a backend failure, and a client that stops reading
 /// a cancellation.
-fn record_stream(inner: CheckpointStream, mut timer: RequestTimer, batch: u64) -> CheckpointStream {
+fn record_stream(
+    inner: CheckpointStream,
+    mut timer: RequestTimer,
+    batch: u64,
+    entry: Arc<ModelEntry>,
+) -> CheckpointStream {
     let started = Instant::now();
     let mut inner = inner.into_inner();
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<CheckpointResponse, Status>>(64);
     tokio::spawn(async move {
+        let _entry = entry;
         let mut outcome: Option<Result<(), Status>> = None;
         while let Some(item) = inner.recv().await {
             match &item {
@@ -827,7 +830,7 @@ mod tests {
     /// The three compute phases are the backend's own marks, as in Triton.
     #[tokio::test]
     async fn run_backend_splits_the_run_at_the_backends_marks() {
-        let execution = run_backend(Arc::new(Phased), Vec::new(), None)
+        let execution = run_backend(Arc::new(Phased), Vec::new(), None, None)
             .await
             .expect("blocking task joins");
         let ComputeTimes {
@@ -857,7 +860,7 @@ mod tests {
     /// not be charged to the backend.
     #[tokio::test]
     async fn run_backend_times_infer_on_the_worker_not_on_resume() {
-        let execution = tokio::spawn(run_backend(Arc::new(Instant), Vec::new(), None));
+        let execution = tokio::spawn(run_backend(Arc::new(Instant), Vec::new(), None, None));
         // Let the task reach `spawn_blocking`, then hog the (single) runtime
         // thread so its completion cannot be observed for a while.
         tokio::task::yield_now().await;
