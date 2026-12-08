@@ -344,6 +344,7 @@ mod checkpoint_e2e_tests {
             server: ServerSection {
                 bind_addr: "127.0.0.1:0".to_string(),
                 ml_backends_path: ml_backends_path.to_string_lossy().into_owned(),
+                model_defaults: Default::default(),
                 http_addr: None,
             },
             models,
