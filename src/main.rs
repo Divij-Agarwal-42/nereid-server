@@ -211,7 +211,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let addr = config.server.bind_addr.parse()?;
     let model_manager = Arc::new(
-        ModelManager::from_config(&config)
+        ModelManager::from_config(&config, config_path)
             .map_err(|status| std::io::Error::other(status.to_string()))?,
     );
 
@@ -340,8 +340,10 @@ mod checkpoint_e2e_tests {
             },
             models,
         };
-        let model_manager =
-            Arc::new(ModelManager::from_config(&config).expect("model manager should build"));
+        let model_manager = Arc::new(
+            ModelManager::from_config(&config, std::path::Path::new("nereid.yaml"))
+                .expect("model manager should build"),
+        );
         let nereid = NereidService::new(model_manager.clone());
 
         let listener = TcpListener::bind("127.0.0.1:0")

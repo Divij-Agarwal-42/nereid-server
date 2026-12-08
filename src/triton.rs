@@ -692,8 +692,10 @@ mod triton_e2e_tests {
                 signature: None,
             }],
         };
-        let model_manager =
-            Arc::new(ModelManager::from_config(&config).expect("model manager should build"));
+        let model_manager = Arc::new(
+            ModelManager::from_config(&config, std::path::Path::new("nereid.yaml"))
+                .expect("model manager should build"),
+        );
         let triton = TritonService::new(model_manager.clone());
 
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -907,8 +909,10 @@ mod triton_e2e_tests {
                 })
                 .to_vec(),
         };
-        let model_manager =
-            Arc::new(ModelManager::from_config(&config).expect("model manager should build"));
+        let model_manager = Arc::new(
+            ModelManager::from_config(&config, std::path::Path::new("nereid.yaml"))
+                .expect("model manager should build"),
+        );
         let triton = TritonService::new(model_manager);
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().unwrap();
@@ -1177,8 +1181,10 @@ mod triton_e2e_tests {
                 signature: None,
             }],
         };
-        let model_manager =
-            Arc::new(ModelManager::from_config(&config).expect("cxx model should build"));
+        let model_manager = Arc::new(
+            ModelManager::from_config(&config, std::path::Path::new("nereid.yaml"))
+                .expect("cxx model should build"),
+        );
         let triton = TritonService::new(model_manager);
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().unwrap();
@@ -1322,8 +1328,10 @@ mod triton_e2e_tests {
                 signature: None,
             }],
         };
-        let model_manager =
-            Arc::new(ModelManager::from_config(&config).expect("cuda onnx model should build"));
+        let model_manager = Arc::new(
+            ModelManager::from_config(&config, std::path::Path::new("nereid.yaml"))
+                .expect("cuda onnx model should build"),
+        );
         let triton = TritonService::new(model_manager);
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().unwrap();

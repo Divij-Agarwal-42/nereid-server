@@ -121,8 +121,10 @@ mod tests {
                 signature: None,
             }],
         };
-        let manager =
-            Arc::new(ModelManager::from_config(&config).expect("model manager should build"));
+        let manager = Arc::new(
+            ModelManager::from_config(&config, std::path::Path::new("nereid.yaml"))
+                .expect("model manager should build"),
+        );
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().unwrap();
         tokio::spawn(serve_on(listener, manager.clone()));
