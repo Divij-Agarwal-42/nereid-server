@@ -409,16 +409,29 @@ impl GrpcInferenceService for TritonService {
         Ok(Response::new(RepositoryModelUnloadResponse {}))
     }
 
-    /// Snapshot the loaded models in the selected repository.
+    /// List active models first, followed by name-only entries for unloaded models.
     async fn repository_index(
         &self,
         request: Request<RepositoryIndexRequest>,
     ) -> Result<Response<RepositoryIndexResponse>, Status> {
         let request = request.into_inner();
         self.check_repository(&request.repository_name)?;
-        let models = self
-            .model_manager
-            .configured_models()
+        let discovered = if request.ready {
+            Vec::new()
+        } else {
+            self.model_manager.repository_models().await?
+        };
+        let loaded = self.model_manager.configured_models();
+        let loaded_names: std::collections::HashSet<_> = loaded.iter().collect();
+        let unloaded: Vec<_> = discovered
+            .into_iter()
+            .filter(|name| !loaded_names.contains(name))
+            .map(|name| ModelIndex {
+                name,
+                ..Default::default()
+            })
+            .collect();
+        let models = loaded
             .into_iter()
             .map(|name| ModelIndex {
                 name,
@@ -426,6 +439,7 @@ impl GrpcInferenceService for TritonService {
                 state: MODEL_STATE_READY.to_string(),
                 reason: String::new(),
             })
+            .chain(unloaded)
             .collect();
         Ok(Response::new(RepositoryIndexResponse { models }))
     }
@@ -934,11 +948,6 @@ mod triton_e2e_tests {
         assert_eq!(meta.inputs[0].shape, vec![-1, 16]);
     }
 
-    /// `RepositoryIndex` lists every configured model as `READY` at version
-    /// `"1"`, in config order; `ready: true` changes nothing (everything nereid
-    /// serves is loaded). The one repository nereid serves is named after
-    /// `server.ml_backends_path`: naming it exactly is the same as naming
-    /// none, and any other name is `NotFound`.
     #[tokio::test]
     async fn repository_index_lists_configured_models() {
         assert!(fixtures_dir().join("model3").is_dir(), "model3 missing");
@@ -1002,11 +1011,20 @@ mod triton_e2e_tests {
                     )
                 })
                 .collect();
-            assert_eq!(
-                entries,
-                vec![("multi", "1", "READY", ""), ("model3", "1", "READY", "")],
-                "repository_name={repository_name:?} ready={ready}: every configured model, in config order"
-            );
+            let loaded = [("multi", "1", "READY", ""), ("model3", "1", "READY", "")];
+            assert!(entries.starts_with(&loaded));
+            let unloaded = &entries[loaded.len()..];
+            if ready {
+                assert!(unloaded.is_empty());
+            } else {
+                assert!(unloaded.contains(&("pymul", "", "", "")));
+                assert!(
+                    unloaded.iter().all(|entry| entry.1.is_empty()
+                        && entry.2.is_empty()
+                        && entry.3.is_empty())
+                );
+                assert!(unloaded.windows(2).all(|pair| pair[0].0 < pair[1].0));
+            }
         }
 
         let status = client
@@ -1547,7 +1565,10 @@ mod triton_e2e_tests {
         let body = r#"{"parameters":{"queue_capacity":4}}"#;
         assert!(post(http, "load", body).await.starts_with("HTTP/1.1 200"));
         let index = grpc
-            .repository_index(RepositoryIndexRequest::default())
+            .repository_index(RepositoryIndexRequest {
+                ready: true,
+                ..Default::default()
+            })
             .await
             .unwrap()
             .into_inner();
@@ -1602,8 +1623,24 @@ mod triton_e2e_tests {
             .await
             .unwrap()
             .into_inner();
-        assert_eq!(index.models.len(), 1);
-        assert_eq!(index.models[0].name, "multi");
+        let entry = index.models.iter().find(|m| m.name == "model3").unwrap();
+        assert_eq!(
+            entry,
+            &ModelIndex {
+                name: "model3".into(),
+                ..Default::default()
+            }
+        );
+        let ready = grpc
+            .repository_index(RepositoryIndexRequest {
+                ready: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(ready.models.len(), 1);
+        assert_eq!(ready.models[0].name, "multi");
         grpc.repository_model_load(load).await.unwrap();
         assert!(post(http, "load", body).await.starts_with("HTTP/1.1 409"));
         assert!(post(http, "unload", body).await.starts_with("HTTP/1.1 400"));

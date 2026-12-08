@@ -27,7 +27,7 @@ are still written against nereid's own contracts (a `.pt` file or a `main.py`).
 
 **Implemented RPCs:** `ServerLive`, `ServerReady`, `ModelReady`, `ServerMetadata`,
 `ModelMetadata`, unary `ModelInfer`, streaming `ModelStreamInfer`, and `RepositoryIndex` (every
-configured model, version `"1"`, state `READY`; the one repository is named after
+repository model by default, loaded models only with `ready: true`; the one repository is named after
 `server.ml_backends_path`, and `repository_name` may be empty or that name). Both backends are
 servable:
 - **Rust `.pt`** — single-tensor and multi-tensor (nested `input {}`/`output {}` blocks in

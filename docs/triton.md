@@ -27,9 +27,9 @@ streaming `ModelStreamInfer`, and `RepositoryIndex`.
 - nereid serves a single implicit model version, `"1"`.
 - **`RepositoryIndex`** — the model-discovery call a client makes on connect (CMSSW's SONIC
   `TritonService`, for one, uses it to learn which models a server offers). nereid answers with
-  one entry per model in `nereid.yaml`, in that order, each at version `"1"` and state `READY`:
-  every model is loaded before the server listens, so there is no other state to report, and the
-  `ready: true` filter therefore excludes nothing. nereid serves exactly one model repository,
+  loaded models first, in load order, each at version `"1"` and state `READY`. By default,
+  unloaded model directories follow in alphabetical order with only their name populated.
+  Setting `ready: true` returns only the loaded entries. nereid serves exactly one model repository,
   named after `server.ml_backends_path` as written in `nereid.yaml`; a request may leave
   `repository_name` empty or name that repository, and any other name is rejected with
   `NOT_FOUND`.

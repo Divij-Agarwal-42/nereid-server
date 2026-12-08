@@ -346,6 +346,42 @@ impl ModelManager {
         self.active.read().unwrap().model_names.clone()
     }
 
+    /// Discover repository directories, including in-repository symlinks accepted by load.
+    pub async fn repository_models(&self) -> Result<Vec<String>, Status> {
+        let root = self.root.clone();
+        tokio::task::spawn_blocking(move || -> std::io::Result<Vec<String>> {
+            let mut names = Vec::new();
+            for entry in std::fs::read_dir(&root)? {
+                let entry = entry?;
+                let Ok(name) = entry.file_name().into_string() else {
+                    continue;
+                };
+                if validate_name(&name).is_err() {
+                    continue;
+                }
+                let kind = entry.file_type()?;
+                if kind.is_symlink() {
+                    let target = match entry.path().canonicalize() {
+                        Ok(path) => path,
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(err) => return Err(err),
+                    };
+                    if target == root || !target.starts_with(&root) || !target.is_dir() {
+                        continue;
+                    }
+                } else if !kind.is_dir() {
+                    continue;
+                }
+                names.push(name);
+            }
+            names.sort_unstable();
+            Ok(names)
+        })
+        .await
+        .map_err(|err| Status::internal(format!("repository index worker failed: {err}")))?
+        .map_err(|err| Status::internal(format!("cannot list model repository: {err}")))
+    }
+
     /// The Prometheus registry every request is accounted in.
     pub fn metrics(&self) -> &Arc<InferenceMetrics> {
         &self.metrics
